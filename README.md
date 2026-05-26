@@ -335,4 +335,31 @@ The pipeline has three layers of caching to avoid redundant work:
 
 | Layer | Location | What it skips |
 |---|---|---|
-| Scrape cache | `data/raw/{date}/{su` |
+| Scrape cache | `data/raw/{date}/{subreddit}.jsonl` | Re-scraping the same subreddit on the same calendar day |
+| Filter cache | `data/filter/{date}.json` | Re-running Haiku on posts already classified today |
+| Synthesis cache | `data/synthesis/{date}.jsonl` | Re-synthesizing threads already processed today |
+
+A fourth cache (`data/processed_ids.json`) persists across days — post IDs that have been synthesized in any previous run are skipped entirely on the next run, so the weekly pipeline only processes genuinely new content.
+
+If a run is interrupted mid-synthesis, restarting picks up from the last completed thread. No work is lost.
+
+## Tests
+
+The test suite covers unit and integration levels. All API calls are mocked, so tests run without an `ANTHROPIC_API_KEY`.
+
+**Run locally:**
+```bash
+python3 -m pytest tests/ -v
+```
+
+**Test modules:**
+
+| File | What it tests |
+|---|---|
+| `tests/test_prefilter.py` | All five rule-based filter gates, keyword blocklist, edge cases |
+| `tests/test_filter_parsing.py` | JSON fence stripping, `_parse_decisions` and `_parse_relevance` fallback behaviour |
+| `tests/test_harmonizer.py` | Field mapping, missing-field defaults, order preservation |
+| `tests/test_clusterer.py` | `_dominant_sentiment` (including empty list), `_top_unmet_needs` filtering, `ClusterResult` defaults |
+| `tests/test_pipeline_integration.py` | End-to-end: harmonize → prefilter → llm_filter → synthesize with mocked Anthropic responses |
+
+**CI:** tests run automatically on every push and pull request to `main` via `.github/workflows/tests.yml`. The pipeline run (`.github/workflows/weekly_run.yml`) is separate and only triggers on schedule or manual dispatch.
