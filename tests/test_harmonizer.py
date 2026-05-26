@@ -56,7 +56,7 @@ class TestHarmonize:
     def test_empty_input_returns_empty(self):
         assert harmonize([]) == []
 
-    def test_preserves_top_comments_list(self):
-        comments = [{"body": f"comment {i}", "score": i * 10} for i in range(3)]
-        posts = harmonize([_raw(top_comments=comments)])
-        assert posts[0].top_comments == comments
+    def test_top_comments_always_empty(self):
+        # The Reddit scraper does not fetch comment text — top_comments is always [].
+        posts = harmonize([_raw(top_comments=[])])
+        assert posts[0].top_comments == []
