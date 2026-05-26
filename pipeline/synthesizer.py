@@ -86,15 +86,16 @@ def _build_thread_text(post: UnifiedPost) -> str:
         f"Subreddit: r/{post.community}",
         f"Title: {post.title}",
         f"Post: {post.body[:500].replace(chr(10), ' ') if post.body else '(no body)'}",
-        "",
-        "Top comments:",
     ]
-    for i, comment in enumerate(post.top_comments, 1):
-        words = comment["body"].split()
-        truncated = " ".join(words[:config.MAX_COMMENT_WORDS])
-        if len(words) > config.MAX_COMMENT_WORDS:
-            truncated += "..."
-        lines.append(f"{i}. {truncated}")
+    if post.top_comments:
+        lines.append("")
+        lines.append("Top comments:")
+        for i, comment in enumerate(post.top_comments, 1):
+            words = comment["body"].split()
+            truncated = " ".join(words[:config.MAX_COMMENT_WORDS])
+            if len(words) > config.MAX_COMMENT_WORDS:
+                truncated += "..."
+            lines.append(f"{i}. {truncated}")
     return "\n".join(lines)
 
 

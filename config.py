@@ -38,8 +38,7 @@ import os as _os
 POSTS_PER_SUBREDDIT = int(_os.environ.get("POSTS_PER_SUBREDDIT", 100))
 SORT = "top"
 TIME_FILTER = _os.environ.get("TIME_FILTER", "week")
-TOP_COMMENTS = 10           # top-level comments only, by score
-MAX_COMMENT_WORDS = 150     # truncate each comment before sending to LLM
+MAX_COMMENT_WORDS = 150     # words per comment sent to LLM (for future comment support)
 
 # Rule-based pre-filter thresholds
 MIN_BODY_WORDS = 30

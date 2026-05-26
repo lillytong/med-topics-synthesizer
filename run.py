@@ -5,29 +5,50 @@ Usage:
     python run.py
 
 Flow:
-    Scrape → Harmonize → Pre-filter → Haiku filter → Synthesize → Embed → Report
+    Scrape → Harmonize → Pre-filter → Haiku filter → Enrich comments
+    → Synthesize → Embed → Store → Cluster → Dashboard → Slack
 """
 
 import asyncio
 import json
+import logging
+import os
+import sys
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
+    stream=sys.stdout,
+)
+logger = logging.getLogger(__name__)
+
 import config
 from scrapers.reddit import scrape_all
 from pipeline.harmonizer import harmonize
 from pipeline.prefilter import prefilter
 from pipeline.filter import llm_filter
-from pipeline.synthesizer import synthesize_all
+from pipeline.synthesizer import synthesize_all, ThreadSummary
 from pipeline.embedder import embed_summaries
 from store.chroma import upsert_summaries
 from pipeline.clusterer import cluster
 from dashboard.generate import generate as generate_dashboard
 from output.report import save_json, save_markdown
 from output.slack import notify
+
+
+def _validate_startup() -> None:
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise SystemExit(
+            "ANTHROPIC_API_KEY is not set. "
+            "Add it to .env or export it in your shell before running."
+        )
 
 
 def _load_cache() -> set[str]:
@@ -42,51 +63,50 @@ def _save_cache(processed_ids: set[str]) -> None:
     Path(config.CACHE_FILE).write_text(json.dumps(list(processed_ids)))
 
 
-def main():
-    print("\n=== med-insights ===\n")
+def main() -> None:
+    _validate_startup()
 
+    logger.info("=== med-insights ===")
 
-    from datetime import datetime
     date_str = datetime.now().strftime("%Y-%m-%d")
     synthesis_checkpoint = Path(config.SYNTHESIS_DIR) / f"{date_str}.jsonl"
 
     processed_ids = _load_cache()
-    stats = {}
+    stats: dict[str, int] = {}
 
     # Shortcut: if synthesis checkpoint exists, skip straight to embed
     if synthesis_checkpoint.exists():
-        print(f"[1-5/7] Checkpoint found — loading {date_str} summaries directly...", flush=True)
-        from pipeline.synthesizer import ThreadSummary
+        logger.info("[1-5/7] Checkpoint found — loading %s summaries directly...", date_str)
         summaries = [
             ThreadSummary(**json.loads(line))
             for line in synthesis_checkpoint.read_text().splitlines() if line
         ]
-        print(f"  {len(summaries)} summaries loaded\n")
+        logger.info("  %d summaries loaded", len(summaries))
     else:
         # 1. Scrape
-        print("[1/7] Scraping Reddit...")
+        logger.info("[1/7] Scraping Reddit...")
         raw_posts = scrape_all(config.RAW_DATA_DIR)
         new_posts = [p for p in raw_posts if p["post_id"] not in processed_ids]
-        print(f"  {len(raw_posts)} total scraped, {len(new_posts)} new (not previously processed)\n")
+        logger.info("  %d total scraped, %d new (not previously processed)", len(raw_posts), len(new_posts))
 
         if not new_posts:
-            print("Nothing new to process.")
+            logger.info("Nothing new to process.")
             return
 
         # 2. Harmonize
-        print("[2/7] Harmonizing...")
+        logger.info("[2/7] Harmonizing...")
         posts = harmonize(new_posts)
         stats["raw"] = len(posts)
-        print(f"  {len(posts)} posts\n")
+        logger.info("  %d posts", len(posts))
 
         # 3. Rule-based pre-filter
-        print("[3/7] Pre-filtering (rules)...")
+        logger.info("[3/7] Pre-filtering (rules)...")
         posts, prefilter_dropped = prefilter(posts)
         stats["after_prefilter"] = len(posts)
-        print(f"  kept {len(posts)}, dropped {len(prefilter_dropped)}\n")
+        logger.info("  kept %d, dropped %d", len(posts), len(prefilter_dropped))
 
         if not posts:
-            print("All posts dropped at pre-filter stage.")
+            logger.warning("All posts dropped at pre-filter stage.")
             return
 
         # 4. Haiku LLM filter (checkpointed per date)
@@ -95,34 +115,38 @@ def main():
         if filter_checkpoint.exists():
             kept_ids = set(json.loads(filter_checkpoint.read_text()))
             posts = [p for p in posts if p.post_id in kept_ids]
-            print(f"[4/7] Filtering (Haiku)... [cache] {len(posts)} posts loaded\n")
+            logger.info("[4/7] Filtering (Haiku)... [cache] %d posts loaded", len(posts))
         else:
-            print("[4/7] Filtering (Haiku)...")
+            logger.info("[4/7] Filtering (Haiku)...")
             posts, llm_dropped = llm_filter(posts)
             filter_checkpoint.parent.mkdir(parents=True, exist_ok=True)
             filter_checkpoint.write_text(json.dumps([p.post_id for p in posts]))
-            print(f"  kept {len(posts)}, dropped {len(llm_dropped)}\n")
+            logger.info("  kept %d, dropped %d", len(posts), len(llm_dropped))
 
         stats["after_llm_filter"] = len(posts)
 
         if not posts:
-            print("All posts dropped at LLM filter stage.")
+            logger.warning("All posts dropped at LLM filter stage.")
             return
 
         # 5. Synthesize
-        print(f"[5/7] Synthesizing {len(posts)} threads (Sonnet)...")
+        logger.info("[5/7] Synthesizing %d threads (Sonnet)...", len(posts))
         summaries = asyncio.run(synthesize_all(posts))
-        print(f"  {len(summaries)} summaries generated\n")
+        logger.info("  %d summaries generated", len(summaries))
+
+    if not summaries:
+        logger.warning("No summaries available — exiting without output.")
+        return
 
     # 6. Embed
-    print(f"[6/7] Embedding {len(summaries)} summaries (bge-small)...", flush=True)
+    logger.info("[6/7] Embedding %d summaries (bge-small)...", len(summaries))
     summaries = embed_summaries(summaries)
-    print(f"  Done — {len(summaries[0].embedding)} dims per summary\n")
+    logger.info("  Done — %d dims per summary", len(summaries[0].embedding))
 
     # 7. Store in vector DB
-    print(f"[7/7] Upserting to ChromaDB...", flush=True)
+    logger.info("[7/7] Upserting to ChromaDB...")
     n_upserted = upsert_summaries(summaries)
-    print(f"  {n_upserted} records upserted\n")
+    logger.info("  %d records upserted", n_upserted)
 
     # Save outputs
     json_path = save_json(summaries, config.OUTPUT_DIR)
@@ -132,18 +156,18 @@ def main():
     _save_cache(processed_ids | {s.post_id for s in summaries})
 
     # Cluster + dashboard
-    print("Clustering embeddings...", flush=True)
+    logger.info("Clustering embeddings...")
     clusters = cluster()
     dashboard_path = generate_dashboard(clusters)
-    print(f"  Dashboard: {dashboard_path}\n")
+    logger.info("  Dashboard: %s", dashboard_path)
 
     # Notify Slack
     notify(summaries, stats, clusters)
 
-    print("Done.")
-    print(f"  JSON:     {json_path}")
-    print(f"  Markdown: {md_path}")
-    print(f"\n  Pipeline stats: {stats}")
+    logger.info("Done.")
+    logger.info("  JSON:     %s", json_path)
+    logger.info("  Markdown: %s", md_path)
+    logger.info("  Pipeline stats: %s", stats)
 
 
 if __name__ == "__main__":

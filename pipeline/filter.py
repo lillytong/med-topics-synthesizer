@@ -9,7 +9,10 @@ Both stages batch FILTER_BATCH_SIZE posts per API call.
 """
 
 import json
+import logging
 import os
+import random
+import time
 
 import anthropic
 from dotenv import load_dotenv
@@ -18,6 +21,8 @@ import config
 from pipeline.harmonizer import UnifiedPost
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 _client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
 
@@ -64,69 +69,65 @@ def _build_body_prompt(posts: list[UnifiedPost]) -> str:
     )
 
 
+def _strip_fence(text: str) -> str:
+    """Remove markdown code fences that the model sometimes wraps JSON in."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("```")[1]
+        if text.startswith("json"):
+            text = text[4:]
+    return text.strip()
+
+
 def _parse_decisions(text: str, count: int) -> list[dict]:
     try:
-        text = text.strip()
-        if text.startswith("```"):
-            text = text.split("```")[1]
-            if text.startswith("json"):
-                text = text[4:]
-        return json.loads(text.strip())
+        return json.loads(_strip_fence(text))
     except Exception:
         return [{"id": i + 1, "decision": "uncertain"} for i in range(count)]
 
 
 def _parse_relevance(text: str, count: int) -> list[dict]:
     try:
-        text = text.strip()
-        if text.startswith("```"):
-            text = text.split("```")[1]
-            if text.startswith("json"):
-                text = text[4:]
-        return json.loads(text.strip())
+        return json.loads(_strip_fence(text))
     except Exception:
-        # On parse failure default to keeping all
         return [{"id": i + 1, "relevant": True, "reason": "parse error — kept"} for i in range(count)]
 
 
-def _run_batch(posts: list[UnifiedPost], prompt: str, parser, default_keep: bool) -> dict[str, dict]:
-    """Run one batched Haiku call and return a map of post_id → decision dict."""
-    batches = [posts[i:i + config.FILTER_BATCH_SIZE] for i in range(0, len(posts), config.FILTER_BATCH_SIZE)]
-    results = {}
-
-    for idx, batch in enumerate(batches):
-        response = _client.messages.create(
-            model=config.HAIKU_MODEL,
-            max_tokens=1024,
-            system=_SYSTEM,
-            messages=[{"role": "user", "content": prompt(batch)}],
-        )
-        decisions = parser(response.content[0].text, len(batch))
-        decision_map = {d["id"]: d for d in decisions}
-
-        for i, post in enumerate(batch, 1):
-            results[post.post_id] = decision_map.get(i, {})
-
-    return results
+def _haiku_call(messages: list[dict], max_tokens: int, max_retries: int = 3) -> str:
+    """Make a Haiku API call with exponential backoff on rate limits."""
+    for attempt in range(max_retries):
+        try:
+            response = _client.messages.create(
+                model=config.HAIKU_MODEL,
+                max_tokens=max_tokens,
+                system=_SYSTEM,
+                messages=messages,
+            )
+            return response.content[0].text
+        except anthropic.RateLimitError:
+            if attempt == max_retries - 1:
+                raise
+            wait = 2 ** attempt + random.random()
+            logger.warning("Rate limit hit, retrying in %.1fs (attempt %d/%d)", wait, attempt + 1, max_retries)
+            time.sleep(wait)
+    raise RuntimeError("unreachable")
 
 
 def llm_filter(posts: list[UnifiedPost]) -> tuple[list[UnifiedPost], list[dict]]:
     kept, dropped = [], []
 
     # --- Stage 1: title only ---
-    print(f"  [haiku s1] classifying {len(posts)} titles...")
+    logger.info("  [haiku s1] classifying %d titles...", len(posts))
     batches = [posts[i:i + config.FILTER_BATCH_SIZE] for i in range(0, len(posts), config.FILTER_BATCH_SIZE)]
 
     relevant_posts, uncertain_posts = [], []
 
-    for idx, batch in enumerate(batches):
-        response = _client.messages.create(
-            model=config.HAIKU_MODEL,
-            max_tokens=512,
-            system=_SYSTEM,
+    for batch in batches:
+        text = _haiku_call(
             messages=[{"role": "user", "content": _build_title_prompt(batch)}],
+            max_tokens=512,
         )
-        decisions = _parse_decisions(response.content[0].text, len(batch))
+        decisions = _parse_decisions(text, len(batch))
         decision_map = {d["id"]: d for d in decisions}
 
         for i, post in enumerate(batch, 1):
@@ -140,21 +141,19 @@ def llm_filter(posts: list[UnifiedPost]) -> tuple[list[UnifiedPost], list[dict]]
             else:
                 uncertain_posts.append(post)
 
-    print(f"    → {len(relevant_posts)} relevant, {len(uncertain_posts)} uncertain, {len(dropped)} dropped")
+    logger.info("    → %d relevant, %d uncertain, %d dropped", len(relevant_posts), len(uncertain_posts), len(dropped))
 
     # --- Stage 2: title + body for uncertain posts only ---
     if uncertain_posts:
-        print(f"  [haiku s2] resolving {len(uncertain_posts)} uncertain posts with body...")
+        logger.info("  [haiku s2] resolving %d uncertain posts with body...", len(uncertain_posts))
         batches2 = [uncertain_posts[i:i + config.FILTER_BATCH_SIZE] for i in range(0, len(uncertain_posts), config.FILTER_BATCH_SIZE)]
 
-        for idx, batch in enumerate(batches2):
-            response = _client.messages.create(
-                model=config.HAIKU_MODEL,
-                max_tokens=1024,
-                system=_SYSTEM,
+        for batch in batches2:
+            text = _haiku_call(
                 messages=[{"role": "user", "content": _build_body_prompt(batch)}],
+                max_tokens=1024,
             )
-            decisions = _parse_relevance(response.content[0].text, len(batch))
+            decisions = _parse_relevance(text, len(batch))
             decision_map = {d["id"]: d for d in decisions}
 
             for i, post in enumerate(batch, 1):

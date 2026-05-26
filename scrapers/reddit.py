@@ -6,20 +6,28 @@ This module:
   1. Fetches top posts per subreddit
   2. Filters bots, NSFW, and promoted posts
   3. Checkpoints to disk — rerunning the same day loads from disk
+
+Note: the public top-posts endpoint does not include comment text.
+top_comments is always [] — the field exists in the schema for future
+data sources that do expose comments.
 """
 
 import hashlib
 import json
+import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
 
 import config
+from pipeline.harmonizer import UnifiedPost
+
+logger = logging.getLogger(__name__)
 
 _SESSION = requests.Session()
 _SESSION.headers.update({"User-Agent": "med-insights/1.0"})
-
 
 
 def _hash_author(name: str) -> str:
@@ -80,7 +88,6 @@ def _scrape_subreddit(subreddit_name: str) -> list[dict]:
         if not after:
             break
 
-        import time
         time.sleep(1)
 
     return posts
@@ -96,15 +103,15 @@ def scrape_all(checkpoint_dir: str) -> list[dict]:
         checkpoint_file = run_dir / f"{subreddit_name}.jsonl"
 
         if checkpoint_file.exists():
-            print(f"  [cache] r/{subreddit_name} — loading from disk")
+            logger.info("  [cache] r/%s — loading from disk", subreddit_name)
             posts = [json.loads(line) for line in checkpoint_file.read_text().splitlines() if line]
         else:
-            print(f"  [scrape] r/{subreddit_name} ...")
+            logger.info("  [scrape] r/%s ...", subreddit_name)
             posts = _scrape_subreddit(subreddit_name)
             with checkpoint_file.open("w") as f:
                 for post in posts:
                     f.write(json.dumps(post) + "\n")
-            print(f"    → {len(posts)} posts saved")
+            logger.info("    → %d posts saved", len(posts))
 
         all_posts.extend(posts)
 

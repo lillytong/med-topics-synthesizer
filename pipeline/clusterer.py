@@ -12,15 +12,20 @@ Returns a list of ClusterResult objects for the dashboard to render.
 """
 
 import json
+import logging
+from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import anthropic
 import numpy as np
 
 import config
 
+logger = logging.getLogger(__name__)
 
 SAMPLE_SIZE = 10   # posts shown in dashboard per cluster — fixed regardless of DB size
+
 
 @dataclass
 class ClusterResult:
@@ -37,11 +42,18 @@ class ClusterResult:
     y: float = 0.0
 
 
-def _fetch_all(collection) -> tuple[list[str], np.ndarray, list[dict]]:
-    """Pull every record from ChromaDB. Returns (ids, embeddings_array, metadatas)."""
+def _dominant_sentiment(sentiments: list[str]) -> str:
+    """Return the most common sentiment, or 'unknown' if the list is empty."""
+    if not sentiments:
+        return "unknown"
+    return Counter(sentiments).most_common(1)[0][0]
+
+
+def _fetch_all(collection) -> tuple[list[str], np.ndarray, list[dict], list[str]]:
+    """Pull every record from ChromaDB. Returns (ids, embeddings_array, metadatas, documents)."""
     total = collection.count()
     if total == 0:
-        return [], np.array([]), []
+        return [], np.array([]), [], []
 
     results = collection.get(include=["embeddings", "metadatas", "documents"])
     ids = results["ids"]
@@ -72,6 +84,13 @@ def _label_cluster(cluster_docs: list[str], client: anthropic.Anthropic) -> str:
     return response.content[0].text.strip()
 
 
+def _top_unmet_needs(needs: list[str], limit: int = 5) -> list[str]:
+    return [
+        n for n in needs
+        if n.lower() not in ("none identified", "none", "n/a", "")
+    ][:limit]
+
+
 def cluster(min_cluster_size: int = 5) -> list[ClusterResult]:
     """
     Main entry point.
@@ -100,14 +119,14 @@ def cluster(min_cluster_size: int = 5) -> list[ClusterResult]:
 
     total = collection.count()
     if total == 0:
-        print("  [clusterer] ChromaDB is empty — nothing to cluster")
+        logger.info("  [clusterer] ChromaDB is empty — nothing to cluster")
         return []
 
-    print(f"  [clusterer] fetching {total} records from ChromaDB...")
+    logger.info("  [clusterer] fetching %d records from ChromaDB...", total)
     ids, embeddings, metadatas, documents = _fetch_all(collection)
 
     # --- UMAP: 384 dims → 2D ---
-    print(f"  [clusterer] UMAP: {embeddings.shape[1]} → 2D...")
+    logger.info("  [clusterer] UMAP: %d → 2D...", embeddings.shape[1])
     reducer = umap.UMAP(
         n_components=2,
         n_neighbors=min(15, total - 1),
@@ -118,7 +137,7 @@ def cluster(min_cluster_size: int = 5) -> list[ClusterResult]:
     coords_2d = reducer.fit_transform(embeddings)   # shape (N, 2)
 
     # --- HDBSCAN clustering ---
-    print(f"  [clusterer] HDBSCAN (min_cluster_size={min_cluster_size})...")
+    logger.info("  [clusterer] HDBSCAN (min_cluster_size=%d)...", min_cluster_size)
     clusterer = hdbscan.HDBSCAN(
         min_cluster_size=min_cluster_size,
         metric="euclidean",   # on UMAP-reduced 2D space
@@ -128,11 +147,9 @@ def cluster(min_cluster_size: int = 5) -> list[ClusterResult]:
 
     n_clusters = len(set(labels)) - (1 if -1 in labels else 0)
     n_noise = int((labels == -1).sum())
-    print(f"  [clusterer] {n_clusters} clusters found, {n_noise} noise points")
+    logger.info("  [clusterer] %d clusters found, %d noise points", n_clusters, n_noise)
 
     # --- Build per-cluster data ---
-    from collections import Counter
-
     cluster_map: dict[int, dict] = {}
     for i, (pid, meta, doc) in enumerate(zip(ids, metadatas, documents)):
         cid = int(labels[i])
@@ -144,7 +161,7 @@ def cluster(min_cluster_size: int = 5) -> list[ClusterResult]:
                 "communities": [],
                 "unmet_needs": [],
                 "coords": [],
-                "posts": [],   # for sample — headline + comment_count + url
+                "posts": [],
             }
         cluster_map[cid]["post_ids"].append(pid)
         cluster_map[cid]["docs"].append(doc)
@@ -171,24 +188,18 @@ def cluster(min_cluster_size: int = 5) -> list[ClusterResult]:
         if cid == -1:
             label = "Noise / uncategorized"
         else:
-            print(f"  [clusterer] labeling cluster {cid} ({len(data['post_ids'])} posts)...")
+            logger.info("  [clusterer] labeling cluster %d (%d posts)...", cid, len(data["post_ids"]))
             label = _label_cluster(data["docs"], anthropic_client)
 
-        dominant_sentiment = Counter(data["sentiments"]).most_common(1)[0][0]
-        unique_communities = sorted(set(data["communities"]))
-        top_needs = [
-            n for n in data["unmet_needs"]
-            if n.lower() not in ("none identified", "none", "n/a", "")
-        ][:5]
         sample = sorted(data["posts"], key=lambda p: p["comment_count"], reverse=True)[:SAMPLE_SIZE]
 
         results.append(ClusterResult(
             cluster_id=cid,
             label=label,
             post_ids=data["post_ids"],
-            dominant_sentiment=dominant_sentiment,
-            communities=unique_communities,
-            top_unmet_needs=top_needs,
+            dominant_sentiment=_dominant_sentiment(data["sentiments"]),
+            communities=sorted(set(data["communities"])),
+            top_unmet_needs=_top_unmet_needs(data["unmet_needs"]),
             sample_posts=sample,
             post_count=len(data["post_ids"]),
             x=float(centroid[0]),
@@ -196,7 +207,7 @@ def cluster(min_cluster_size: int = 5) -> list[ClusterResult]:
         ))
 
     # --- Write cluster_id + 2D coords back to ChromaDB metadata ---
-    print("  [clusterer] writing cluster assignments back to ChromaDB...")
+    logger.info("  [clusterer] writing cluster assignments back to ChromaDB...")
     update_ids, update_metadatas = [], []
     for i, pid in enumerate(ids):
         new_meta = dict(metadatas[i])
@@ -206,7 +217,6 @@ def cluster(min_cluster_size: int = 5) -> list[ClusterResult]:
         update_ids.append(pid)
         update_metadatas.append(new_meta)
 
-    # ChromaDB update in batches of 500 to stay under limits
     batch = 500
     for start in range(0, len(update_ids), batch):
         collection.update(
@@ -218,19 +228,17 @@ def cluster(min_cluster_size: int = 5) -> list[ClusterResult]:
     data_dir = Path("data")
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    # Labels: cluster_id → theme label
     (data_dir / "cluster_labels.json").write_text(json.dumps(
         {str(r.cluster_id): r.label for r in results}, indent=2
     ))
 
-    # Assignments: post_id → cluster_id + 2D coords
     assignments = {
         pid: {"cluster_id": int(labels[i]), "umap_x": float(coords_2d[i][0]), "umap_y": float(coords_2d[i][1])}
         for i, pid in enumerate(ids)
     }
     (data_dir / "cluster_assignments.json").write_text(json.dumps(assignments, indent=2))
 
-    print(f"  [clusterer] done — {len(results)} clusters (including noise)")
+    logger.info("  [clusterer] done — %d clusters (including noise)", len(results))
     return results
 
 
@@ -241,8 +249,6 @@ def load_cached_results() -> list[ClusterResult]:
     Returns empty list if no cluster data exists yet.
     """
     import chromadb
-    from collections import Counter
-    from pathlib import Path
 
     labels_path = Path("data") / "cluster_labels.json"
     if not labels_path.exists():
@@ -288,12 +294,9 @@ def load_cached_results() -> list[ClusterResult]:
             cluster_id=cid,
             label=label,
             post_ids=d["post_ids"],
-            dominant_sentiment=Counter(d["sentiments"]).most_common(1)[0][0],
+            dominant_sentiment=_dominant_sentiment(d["sentiments"]),
             communities=sorted(set(d["communities"])),
-            top_unmet_needs=[
-                n for n in d["unmet_needs"]
-                if n.lower() not in ("none identified", "none", "n/a", "")
-            ][:5],
+            top_unmet_needs=_top_unmet_needs(d["unmet_needs"]),
             sample_posts=sample,
             post_count=len(d["post_ids"]),
             x=float(sum(d["xs"]) / len(d["xs"])),

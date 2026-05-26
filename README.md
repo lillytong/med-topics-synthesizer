@@ -84,10 +84,7 @@ The same post traced through the full pipeline:
   "comment_count": 134,
   "url": "https://www.reddit.com/r/Psychiatry/comments/1ktz4m2/...",
   "flair": "Pharmacology",
-  "top_comments": [
-    { "body": "Same here. We've started keeping a template appeal letter...", "score": 312 },
-    { "body": "The agranulocytosis argument should be an automatic override...", "score": 287 }
-  ]
+  "top_comments": []
 }
 ```
 
@@ -105,13 +102,21 @@ UnifiedPost(
   comment_count = 134,
   url          = "https://www.reddit.com/r/Psychiatry/comments/1ktz4m2/...",
   flair        = "Pharmacology",
-  top_comments = [{"body": "Same here...", "score": 312}, ...]
+  top_comments = []
 )
 ```
 
 **Step 3 — Rule-based pre-filter** (pass/drop, no transformation)
+
+Five cheap Python checks, zero API cost. Drops a post if any of these are true:
+- Body is `[deleted]` or `[removed]` with a short title
+- Body is link-only (fewer than 10 real words after stripping URLs)
+- Flair is `"Humor"`
+- Title contains a blocked keyword (USMLE, match day, TV shows, weekly megathreads, memes, etc.)
+- Body is under `MIN_BODY_WORDS` and title is under 8 words
+
 ```
-✓ PASS  score=847 ≥ floor, body length ok, flair not blocklisted
+✓ PASS  not deleted, has substantive body, flair not blocked, no blocked keywords, body length ok
 ```
 
 **Step 4 — Haiku LLM filter** (pass/drop, no transformation)
@@ -217,11 +222,6 @@ cd med-insights
 pip install -r requirements.txt
 ```
 
-Clustering requires two additional packages:
-```bash
-pip install hdbscan umap-learn
-```
-
 **3. Configure credentials**
 ```bash
 cp .env.example .env
@@ -307,8 +307,6 @@ All tuneable settings are in `config.py`:
 | `SUBREDDITS` | 8 subs | — | Which communities to scrape |
 | `POSTS_PER_SUBREDDIT` | 100 | `POSTS_PER_SUBREDDIT` | Top posts per subreddit |
 | `TIME_FILTER` | `"week"` | `TIME_FILTER` | Lookback window (`day`, `week`, `month`, `year`) |
-| `TOP_COMMENTS` | 10 | — | Top-level comments included per thread |
-| `MAX_COMMENT_WORDS` | 150 | — | Words per comment sent to LLM |
 | `FILTER_BATCH_SIZE` | 20 | — | Posts per Haiku API call |
 | `SYNTHESIS_CONCURRENCY` | 2 | — | Concurrent Sonnet requests |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | — | Local model, no API key, 384 dims |
