@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import anthropic
+import logging
 from dotenv import load_dotenv
 
 import config
@@ -20,7 +21,21 @@ from pipeline.harmonizer import UnifiedPost
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 _client = anthropic.AsyncAnthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
+
+_total_input_tokens = 0
+_total_output_tokens = 0
+
+
+def get_token_usage() -> dict[str, int]:
+    """Return cumulative token usage for this process (input, output, total)."""
+    return {
+        "input_tokens": _total_input_tokens,
+        "output_tokens": _total_output_tokens,
+        "total_tokens": _total_input_tokens + _total_output_tokens,
+    }
 
 # Tool schema enforces the exact shape we want back from Sonnet
 _SUMMARY_TOOL = {
@@ -100,6 +115,7 @@ def _build_thread_text(post: UnifiedPost) -> str:
 
 
 async def _synthesize_one(post: UnifiedPost, semaphore: asyncio.Semaphore) -> Optional[ThreadSummary]:
+    global _total_input_tokens, _total_output_tokens
     async with semaphore:
         max_retries = 4
         for attempt in range(max_retries):
@@ -120,6 +136,8 @@ async def _synthesize_one(post: UnifiedPost, semaphore: asyncio.Semaphore) -> Op
                     tool_choice={"type": "tool", "name": "record_thread_summary"},
                 )
 
+                _total_input_tokens += response.usage.input_tokens
+                _total_output_tokens += response.usage.output_tokens
                 tool_block = next(b for b in response.content if b.type == "tool_use")
                 return ThreadSummary(
                     post_id=post.post_id,
@@ -131,12 +149,12 @@ async def _synthesize_one(post: UnifiedPost, semaphore: asyncio.Semaphore) -> Op
                 )
             except anthropic.RateLimitError:
                 if attempt == max_retries - 1:
-                    print(f"\n  [synthesizer] rate limit, giving up on {post.post_id}")
+                    logger.warning("Rate limit — giving up on %s after %d attempts", post.post_id, max_retries)
                     return None
                 wait = 2 ** attempt + random.random()
                 await asyncio.sleep(wait)
-            except Exception as e:
-                print(f"\n  [synthesizer] error on {post.post_id}: {e}")
+            except anthropic.APIError as e:
+                logger.error("API error on %s: %s", post.post_id, e)
                 return None
 
 

@@ -9,6 +9,8 @@ Text input: headline + clinical_problem + unmet_need concatenated.
 Embeddings are stored directly on the ThreadSummary object.
 """
 
+import sys
+
 from sentence_transformers import SentenceTransformer
 
 import config
@@ -18,6 +20,7 @@ _model = SentenceTransformer(config.EMBEDDING_MODEL)
 
 
 def embed_summaries(summaries: list[ThreadSummary]) -> list[ThreadSummary]:
+    """Embed each summary in-place using bge-small. Returns the same list with embeddings populated."""
     if not summaries:
         return summaries
 
@@ -29,7 +32,7 @@ def embed_summaries(summaries: list[ThreadSummary]) -> list[ThreadSummary]:
     all_embeddings = _model.encode(
         texts,
         batch_size=config.EMBEDDING_BATCH_SIZE,
-        show_progress_bar=True,
+        show_progress_bar=sys.stdout.isatty(),
         normalize_embeddings=True,
     )
 

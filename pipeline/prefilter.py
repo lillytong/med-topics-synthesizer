@@ -35,6 +35,7 @@ def _is_link_only(body: str) -> bool:
 
 
 def _check(post: UnifiedPost) -> tuple[bool, str]:
+    """Return (keep, reason) for a single post."""
     # 1. Deleted or removed
     if post.body in ("[deleted]", "[removed]") and len(post.title.split()) < 8:
         return False, "deleted/removed with short title"
@@ -63,6 +64,7 @@ def _check(post: UnifiedPost) -> tuple[bool, str]:
 
 
 def prefilter(posts: list[UnifiedPost]) -> tuple[list[UnifiedPost], list[dict]]:
+    """Apply rule-based filters. Returns (kept, dropped) where dropped entries include the reason."""
     kept, dropped = [], []
     for post in posts:
         relevant, reason = _check(post)

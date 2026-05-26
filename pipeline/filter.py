@@ -93,8 +93,22 @@ def _parse_relevance(text: str, count: int) -> list[dict]:
         return [{"id": i + 1, "relevant": True, "reason": "parse error — kept"} for i in range(count)]
 
 
+_total_input_tokens = 0
+_total_output_tokens = 0
+
+
+def get_token_usage() -> dict[str, int]:
+    """Return cumulative token usage for this process (input, output, total)."""
+    return {
+        "input_tokens": _total_input_tokens,
+        "output_tokens": _total_output_tokens,
+        "total_tokens": _total_input_tokens + _total_output_tokens,
+    }
+
+
 def _haiku_call(messages: list[dict], max_tokens: int, max_retries: int = 3) -> str:
     """Make a Haiku API call with exponential backoff on rate limits."""
+    global _total_input_tokens, _total_output_tokens
     for attempt in range(max_retries):
         try:
             response = _client.messages.create(
@@ -103,6 +117,8 @@ def _haiku_call(messages: list[dict], max_tokens: int, max_retries: int = 3) -> 
                 system=_SYSTEM,
                 messages=messages,
             )
+            _total_input_tokens += response.usage.input_tokens
+            _total_output_tokens += response.usage.output_tokens
             return response.content[0].text
         except anthropic.RateLimitError:
             if attempt == max_retries - 1:

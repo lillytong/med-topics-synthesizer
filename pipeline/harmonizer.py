@@ -23,6 +23,7 @@ class UnifiedPost:
 
 
 def harmonize(raw_posts: list[dict]) -> list[UnifiedPost]:
+    """Normalize raw scraper dicts into UnifiedPost objects, filling defaults for missing fields."""
     return [
         UnifiedPost(
             post_id=r["post_id"],

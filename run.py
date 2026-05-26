@@ -34,7 +34,8 @@ from scrapers.reddit import scrape_all
 from pipeline.harmonizer import harmonize
 from pipeline.prefilter import prefilter
 from pipeline.filter import llm_filter
-from pipeline.synthesizer import synthesize_all, ThreadSummary
+from pipeline.synthesizer import synthesize_all, ThreadSummary, get_token_usage as synth_usage
+from pipeline.filter import get_token_usage as filter_usage
 from pipeline.embedder import embed_summaries
 from store.chroma import upsert_summaries
 from pipeline.clusterer import cluster
@@ -164,10 +165,19 @@ def main() -> None:
     # Notify Slack
     notify(summaries, stats, clusters)
 
+    fu = filter_usage()
+    su = synth_usage()
+    total_tokens = fu["total_tokens"] + su["total_tokens"]
     logger.info("Done.")
     logger.info("  JSON:     %s", json_path)
     logger.info("  Markdown: %s", md_path)
     logger.info("  Pipeline stats: %s", stats)
+    logger.info(
+        "  Token usage — filter: %d (%d in / %d out)  synthesis: %d (%d in / %d out)  total: %d",
+        fu["total_tokens"], fu["input_tokens"], fu["output_tokens"],
+        su["total_tokens"], su["input_tokens"], su["output_tokens"],
+        total_tokens,
+    )
 
 
 if __name__ == "__main__":
