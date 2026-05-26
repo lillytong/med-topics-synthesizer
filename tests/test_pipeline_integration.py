@@ -113,10 +113,6 @@ class TestPipelineIntegration:
         kept, _ = prefilter(posts)
 
         with patch("pipeline.filter._client") as mock_client:
-            mock_client.messages.create.side_effect = lambda **kw: _mock_filter_response(
-                len(kw["messages"][0]["content"].split("\n[")) - 1 or 1
-            )
-            # Simpler: just return a fixed-size response per batch
             mock_client.messages.create.return_value = _mock_filter_response(len(kept))
 
             result, dropped = llm_filter(kept)
@@ -124,19 +120,16 @@ class TestPipelineIntegration:
         assert len(result) == len(kept)
         assert len(dropped) == 0
 
-    def test_synthesizer_produces_thread_summaries(self):
+    def test_synthesizer_produces_thread_summaries(self, tmp_path):
         from pipeline.synthesizer import synthesize_all
 
         posts = harmonize(RAW_POSTS[:3])
         kept, _ = prefilter(posts)
 
-        with patch("pipeline.synthesizer._client") as mock_client:
+        with patch("pipeline.synthesizer._checkpoint_path", return_value=tmp_path / "synthesis.jsonl"), \
+             patch("pipeline.synthesizer._client") as mock_client:
             async def fake_create(**kw):
-                post_id = "unknown"
-                for msg in kw.get("messages", []):
-                    if isinstance(msg.get("content"), str) and "Subreddit:" in msg["content"]:
-                        break
-                return _mock_synthesis_response(post_id)
+                return _mock_synthesis_response("unknown")
 
             mock_client.messages.create = fake_create
             summaries = asyncio.run(synthesize_all(kept))
@@ -149,14 +142,15 @@ class TestPipelineIntegration:
             assert len(s.key_findings) >= 1
             assert s.sentiment in {"frustrated", "uncertain", "seeking_advice", "informational", "debating"}
 
-    def test_full_pipeline_shape(self):
+    def test_full_pipeline_shape(self, tmp_path):
         """Smoke test: data shape is consistent from harmonize through synthesize."""
         from pipeline.synthesizer import synthesize_all
 
         posts = harmonize(RAW_POSTS)
         kept, dropped = prefilter(posts)
 
-        with patch("pipeline.filter._client") as mock_filter, \
+        with patch("pipeline.synthesizer._checkpoint_path", return_value=tmp_path / "synthesis.jsonl"), \
+             patch("pipeline.filter._client") as mock_filter, \
              patch("pipeline.synthesizer._client") as mock_synth:
 
             mock_filter.messages.create.return_value = _mock_filter_response(len(kept))
